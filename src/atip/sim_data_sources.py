@@ -180,7 +180,7 @@ class ATElementDataSource(pytac.data_source.DataSource):
         """
         if field in self._fields:
             if field in self._set_field_funcs.keys():
-                await self._atsim.queue_set(self._make_change, field, value)
+                self._atsim.queue_set(self._make_change, field, value)
             else:
                 raise HandleException(
                     f"Field {field} cannot be set on element data source {self}."

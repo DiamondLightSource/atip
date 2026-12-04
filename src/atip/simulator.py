@@ -8,6 +8,7 @@ from enum import StrEnum, auto
 from warnings import warn
 
 import at
+import at.tracking.utils
 import numpy
 from numpy.typing import ArrayLike
 from pytac.exceptions import DataSourceException, FieldException
@@ -60,14 +61,17 @@ class LatticeData:
 
 
 def calculate_optics(
-    at_lattice: at.lattice_object.Lattice, refpts: ArrayLike, sp: SimParams
+    at_lattice: at.lattice_object.Lattice,
+    refpts: ArrayLike,
+    _last_orbit,
+    sp: SimParams,
 ) -> LatticeData:
     """Perform the physics calculations on the lattice.
 
     .. Note:: We choose to use the more physically accurate find_orbit6 and
-       linopt6 functions over their faster but less representative 4d or 2d
-       equivalents (find_orbit4, linopt2, & linopt4), see the docstrings for
-       those functions in PyAT for more information.
+    linopt6 functions over their faster but less representative 4d or 2d
+    equivalents (find_orbit4, linopt2, & linopt4), see the docstrings for
+    those functions in PyAT for more information.
 
     Args:
         at_lattice (at.lattice_object.Lattice): AT lattice definition.
@@ -79,7 +83,7 @@ def calculate_optics(
     Returns:
         LatticeData: The calculated lattice data.
     """
-    logging.debug("Starting physics calculations.")
+    logging.info("Starting physics calculations.")
     logging.debug(
         f"Using simulation params: {sp.linopt}, emittance={sp.emittance}, chromaticity="
         f"{sp.chromaticity}, radiation={sp.radiation}"
@@ -97,7 +101,7 @@ def calculate_optics(
             linopt_func = at_lattice.linopt6
 
     # Perform pyAT orbit calculation
-    orbit0, _ = orbit_func()
+    orbit0, _ = orbit_func(guess=_last_orbit)
     logging.debug("Completed orbit calculation.")
 
     # Perform pyAT linear optics calculation
@@ -107,6 +111,8 @@ def calculate_optics(
         orbit=orbit0,
         keep_lattice=True,
     )
+    full_twiss = numpy.zeros(len(refpts), dtype=twiss.dtype)
+    full_twiss[refpts] = twiss
     logging.debug("Completed linear optics calculation.")
 
     if sp.emittance:
@@ -116,13 +122,16 @@ def calculate_optics(
         emitdata = ()
 
     if sp.radiation:
-        radint = at_lattice.get_radiation_integrals(twiss=twiss)
+        radint = at_lattice.get_radiation_integrals(twiss=full_twiss)
+        # radint = at_lattice.radiation_parameters()
         logging.debug("Completed radiation calculation")
     else:
         radint = ()
 
     logging.debug("All calculation complete.")
-    return LatticeData(twiss, beamdata.tune, beamdata.chromaticity, emitdata, radint)
+    return LatticeData(
+        full_twiss, beamdata.tune, beamdata.chromaticity, emitdata, radint
+    ), orbit0
 
 
 class ATSimulator:
@@ -200,7 +209,19 @@ class ATSimulator:
                 f"If passed, 'callback' should be callable, {callback} is not."
             )
         atsim._at_lat = at_lattice
-        atsim._rp = numpy.ones(len(at_lattice) + 1, dtype=bool)
+
+        # Call pyAT's own variable_refs once at startup
+        _initial_var_refs = at.tracking.utils.variable_refs(at_lattice)
+
+        # If the lattice contains no variable elements, cache the empty mask
+        # so pyAT skips scanning all 4,000 elements on every tracking pass
+        if not numpy.any(_initial_var_refs):
+            at.tracking.utils.variable_refs = lambda ring: _initial_var_refs
+
+        atsim._rp = numpy.zeros(len(at_lattice) + 1, dtype=bool)
+        for i, element in enumerate(at_lattice):
+            if element.Class != "Drift":
+                atsim._rp[i] = 1
 
         if sim_params is None:
             sim_params = SimParams()
@@ -210,24 +231,27 @@ class ATSimulator:
             atsim._at_lat.enable_6d()
 
         # Initial phys data calculation.
-        atsim._lattice_data = calculate_optics(
-            atsim._at_lat, atsim._rp, atsim._sim_params
+        atsim._lattice_data, atsim._last_orbit = calculate_optics(
+            atsim._at_lat, atsim._rp, None, atsim._sim_params
         )
 
         atsim._loop = asyncio.get_event_loop()  # TODO: check a loop is running
         atsim._queue = asyncio.Queue()
         atsim._paused = asyncio.Event()
         atsim._quit_thread = asyncio.Event()
+        atsim._do_calc = asyncio.Event()
         atsim._up_to_date = asyncio.Event()
         atsim._up_to_date.set()
         atsim._new_data_lock = asyncio.Lock()
+        atsim._calculation_worker_pool = concurrent.futures.ProcessPoolExecutor()
 
+        atsim._queue_handler_task = asyncio.create_task(atsim._queue_handler())
         atsim._calculation_task = asyncio.create_task(
             atsim._recalculate_phys_data(callback)
         )  # This task should last the lifetime of the program
         return atsim
 
-    async def queue_set(self, func, field, value):
+    def queue_set(self, func, field, value):
         """Add a change to the queue, to be applied when the queue is emptied.
 
         Args:
@@ -235,7 +259,7 @@ class ATSimulator:
             field (str): The field to be changed.
             value (float): The value to be set.
         """
-        await self._queue.put((func, field, value))
+        self._queue.put_nowait((func, field, value))
         # If this flag gets cleared while we are recalculating, then it can cause
         # everything to lock, so we setup a lock between this function and the
         # recalculate function
@@ -247,9 +271,20 @@ class ATSimulator:
         AT lattice.
         """
         logging.debug("Waiting for new item in queue")
-        apply_change_method, field, value = await self._queue.get()
-        apply_change_method(field, value)
-        logging.debug("Processed item from queue")
+        change = await self._queue.get()
+        return change
+
+    async def _gather_many_samples(self):
+        """ """
+        changes = []
+        changes.append(await self._gather_one_sample())
+        logging.debug("Waiting for new item in queue")
+        while True:
+            try:
+                changes.append(self._queue.get_nowait())
+            except asyncio.QueueEmpty:
+                break
+        return changes
 
     async def cancel_calculation_task(self, timeout=10):
         """Quit the calculation thread after the current loop is complete."""
@@ -270,19 +305,34 @@ class ATSimulator:
         cutoff_time = 1  # seconds
         wait_time = 0.01  # seconds
 
-        await self._gather_one_sample()
-        self._up_to_date.clear()
-        try:
-            async with asyncio.timeout(cutoff_time):
-                while True:
-                    try:
-                        async with asyncio.timeout(wait_time):
-                            await self._gather_one_sample()
-                    except TimeoutError:
-                        return
-        except TimeoutError:
-            logging.warning("Forcing recalculation")
-            return
+        changes = []
+        while True:
+            changes.append(await self._gather_one_sample())
+            # the lock is to stop us clearing the up to date flag while the callbacks run
+            async with self._new_data_lock:
+                self._up_to_date.clear()
+                try:
+                    async with asyncio.timeout(cutoff_time):
+                        while True:
+                            # Wait for queue to build up
+                            await asyncio.sleep(0.01)
+                            try:
+                                async with asyncio.timeout(wait_time):
+                                    changes.extend(await self._gather_many_samples())
+                            except TimeoutError:
+                                break
+
+                except TimeoutError:
+                    logging.warning("Forcing recalculation")
+
+                finally:
+                    # Process items from queue
+                    logging.info(f"Processing {len(changes)} items from queue")
+                    # It takes a negligable time to processes the queue
+                    while changes:
+                        func, field, val = changes.pop()
+                        func(field, val)
+                    self._do_calc.set()
 
     async def _recalculate_phys_data(self, callback):
         """Run as a never ending asyncio task. Recalculates the physics
@@ -306,38 +356,45 @@ class ATSimulator:
             at.AtWarning: any error or exception that was raised in the thread,
                            but as a warning.
         """
-        logging.debug("Starting recalculation loop")
+        logging.error("Starting recalculation loop")
         while not self._quit_thread.is_set():
-            await self._queue_handler()
             logging.debug("Recalculating simulation with new setpoints.")
             if not self._paused.is_set():
-                with concurrent.futures.ProcessPoolExecutor() as pool:
-                    try:
-                        self._lattice_data = await self._loop.run_in_executor(
-                            pool,
-                            calculate_optics,
-                            self._at_lat,
-                            self._rp,
-                            self._sim_params,
-                        )
-                    except Exception as e:
-                        # If an error is found while doing the calculations we dont
-                        # update lattice data. TODO: We currently update the pvs
-                        # anyway but this wont do anything, so could be improved
-                        warn(at.AtWarning(e), stacklevel=1)
-                        logging.warning(
-                            "PVs will not be updated due to simulation exception"
-                        )
-                        continue
+                await asyncio.wait_for(self._do_calc.wait(), None)
+                self._do_calc.clear()
+                try:
+                    (
+                        self._lattice_data,
+                        self._last_orbit,
+                    ) = await self._loop.run_in_executor(
+                        self._calculation_worker_pool,
+                        calculate_optics,
+                        self._at_lat,
+                        self._rp,
+                        self._last_orbit,
+                        self._sim_params,
+                    )
+                except Exception as e:
+                    # If an error is found while doing the calculations we dont
+                    # update lattice data. TODO: We currently update the pvs
+                    # anyway but this wont do anything, so could be improved
+                    warn(at.AtWarning(e), stacklevel=1)
+                    logging.warning(
+                        "PVs will not be updated due to simulation exception"
+                    )
+                    raise e
                 # Signal the up to date flag since the physics data is now up to
                 # date. We do this before the callback is executed in case the
                 # callback checks the flag.
-                self._up_to_date.set()
-                logging.debug("Simulation up to date.")
-                if callback is not None:
-                    logging.debug(f"Executing callback function: {callback.__name__}")
-                    await callback()
-                    logging.debug("Callback completed.")
+                async with self._new_data_lock:
+                    self._up_to_date.set()
+                    logging.debug("Simulation up to date.")
+                    if callback is not None:
+                        logging.debug(
+                            f"Executing callback function: {callback.__name__}"
+                        )
+                        await callback()
+                        logging.debug("Callback completed.")
 
     def toggle_calculations(self):
         """Pause or unpause the physics calculations by setting or clearing the
