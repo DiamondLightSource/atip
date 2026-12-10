@@ -3,9 +3,11 @@
 import asyncio
 import logging
 import multiprocessing
+import warnings
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from enum import StrEnum, auto
+from functools import partial
 
 import at
 import at.tracking.utils
@@ -13,6 +15,8 @@ import numpy
 from numpy.typing import ArrayLike
 from pytac.exceptions import DataSourceException, FieldException
 from scipy.constants import speed_of_light
+
+warnings.simplefilter("always", at.AtWarning)
 
 
 class LinoptType(StrEnum):
@@ -51,18 +55,6 @@ class SimParams:
                 )
 
 
-# Global variable held locally by each outer worker process
-mp_ctx = multiprocessing.get_context("spawn")
-sim_worker_pool = ProcessPoolExecutor(max_workers=4, mp_context=mp_ctx)
-
-
-def init_outer_worker():
-    """Runs once when each outer worker starts up."""
-    global sim_worker_pool
-    logging.info("Initialising worker")
-    sim_worker_pool = ProcessPoolExecutor(max_workers=4, mp_context=mp_ctx)
-
-
 @dataclass
 class LatticeData:
     twiss: ArrayLike
@@ -70,104 +62,6 @@ class LatticeData:
     chrom: ArrayLike
     emittance: ArrayLike
     radint: ArrayLike
-
-
-def calculate_optics(
-    at_lattice: at.lattice_object.Lattice,
-    refpts: ArrayLike,
-    _last_orbit,
-    sp: SimParams,
-) -> LatticeData:
-    """Perform the physics calculations on the lattice.
-
-    .. Note:: We choose to use the more physically accurate find_orbit6 and
-    linopt6 functions over their faster but less representative 4d or 2d
-    equivalents (find_orbit4, linopt2, & linopt4), see the docstrings for
-    those functions in PyAT for more information.
-
-    Args:
-        at_lattice (at.lattice_object.Lattice): AT lattice definition.
-        refpts (numpy.typing.NDArray): A boolean array specifying the points at which
-            to calculate physics data.
-        sp (SimParams): An optional dataclass containing the pyAT simulation
-            parameters to use.
-
-    Returns:
-        LatticeData: The calculated lattice data.
-    """
-    logging.info("Starting physics calculations.")
-    logging.debug(
-        f"Using simulation params: {sp.linopt}, emittance={sp.emittance}, chromaticity="
-        f"{sp.chromaticity}, radiation={sp.radiation}"
-    )
-
-    match sp.linopt:
-        case LinoptType.LINOPT2:
-            orbit_func = at_lattice.find_orbit
-            linopt_func = at_lattice.linopt2
-        case LinoptType.LINOPT4:
-            orbit_func = at_lattice.find_orbit4
-            linopt_func = at_lattice.linopt4
-        case LinoptType.LINOPT6:
-            orbit_func = at_lattice.find_orbit6
-            linopt_func = at_lattice.linopt6
-
-    at_lattice_4d = at_lattice.disable_6d(copy=True)
-
-    # Perform pyAT orbit calculation
-    orbit0, _ = orbit_func(refpts=refpts, guess=_last_orbit)
-    logging.debug("Completed orbit calculation.")
-
-    # Perform pyAT linear optics calculation
-    _, beamdata, twiss = linopt_func(
-        refpts=refpts,
-        get_chrom=False,
-        orbit=orbit0,
-        keep_lattice=True,
-    )
-    full_twiss = numpy.zeros(len(refpts), dtype=twiss.dtype)
-    full_twiss[refpts] = twiss
-    logging.debug("Completed linear optics calculation.")
-
-    p1 = None
-    p2 = None
-    p3 = None
-    p4 = None
-    dp_step = 1e-6
-
-    if sp.emittance:
-        p1 = sim_worker_pool.submit(
-            at_lattice.ohmi_envelope, orbit=orbit0, keep_lattice=True
-        )
-        logging.debug("Completed emittance calculation")
-    else:
-        emitdata = ()
-
-    if sp.radiation:
-        p2 = sim_worker_pool.submit(
-            at_lattice.get_radiation_integrals, twiss=full_twiss
-        )
-        # radint = at_lattice.radiation_parameters()
-        logging.debug("Completed radiation calculation")
-    else:
-        radint = ()
-
-    if sp.chromaticity:
-        p3 = sim_worker_pool.submit(at_lattice_4d.get_tune, dp=0.0)
-        p4 = sim_worker_pool.submit(at_lattice_4d.get_tune, dp=dp_step)
-
-    emitdata = p1.result()
-    radint = p2.result()
-    tunes_0 = p3.result()
-    tunes_dp = p4.result()
-
-    chrom = (tunes_dp - tunes_0) / dp_step
-    beamdata["chromaticity"] = numpy.append(chrom, 0.0)
-
-    logging.debug("All calculation complete.")
-    return LatticeData(
-        full_twiss, beamdata.tune, beamdata.chromaticity, emitdata, radint
-    ), orbit0
 
 
 class ATSimulator:
@@ -254,7 +148,8 @@ class ATSimulator:
         if not numpy.any(_initial_var_refs):
             at.tracking.utils.variable_refs = lambda ring: _initial_var_refs
 
-        atsim.executor = ProcessPoolExecutor(max_workers=4)
+        mp_ctx = multiprocessing.get_context("spawn")
+        atsim._executor = ProcessPoolExecutor(max_workers=5, mp_context=mp_ctx)
 
         atsim._rp = numpy.zeros(len(at_lattice) + 1, dtype=bool)
         for i, element in enumerate(at_lattice):
@@ -269,10 +164,7 @@ class ATSimulator:
             atsim._at_lat.enable_6d()
 
         # Initial phys data calculation.
-        atsim._lattice_data, atsim._last_orbit = calculate_optics(
-            atsim._at_lat, atsim._rp, None, atsim._sim_params
-        )
-
+        atsim._orbit = None
         atsim._loop = asyncio.get_event_loop()  # TODO: check a loop is running
         atsim._queue = asyncio.Queue()
         atsim._paused = asyncio.Event()
@@ -282,11 +174,129 @@ class ATSimulator:
         atsim._up_to_date.set()
         atsim._new_data_lock = asyncio.Lock()
 
+        atsim._lattice_data, atsim._orbit = await atsim.calculate_optics(atsim._at_lat)
         atsim._queue_handler_task = asyncio.create_task(atsim._queue_handler())
         atsim._calculation_task = asyncio.create_task(
             atsim._recalculate_phys_data(callback)
         )  # This task should last the lifetime of the program
         return atsim
+
+    async def calculate_optics(self, at_lattice):
+        """Perform the physics calculations on the lattice.
+
+        .. Note:: We choose to use the more physically accurate find_orbit6 and
+        linopt6 functions over their faster but less representative 4d or 2d
+        equivalents (find_orbit4, linopt2, & linopt4), see the docstrings for
+        those functions in PyAT for more information.
+
+        Args:
+            at_lattice (at.lattice_object.Lattice): AT lattice definition.
+            refpts (numpy.typing.NDArray): A boolean array specifying the points at
+                which to calculate physics data.
+            sp (SimParams): An optional dataclass containing the pyAT simulation
+                parameters to use.
+
+        Returns:
+            LatticeData: The calculated lattice data.
+        """
+        sp = self._sim_params
+        refpts = self._rp
+        at_lattice_4d = at_lattice.disable_6d(copy=True)
+
+        logging.info("Starting physics calculations.")
+        logging.debug(
+            f"Using simulation params: {sp.linopt}, emittance={sp.emittance}, "
+            f"chromaticity={sp.chromaticity}, radiation={sp.radiation}"
+        )
+
+        match sp.linopt:
+            case LinoptType.LINOPT2:
+                orbit_func = at_lattice.find_orbit
+                linopt_func = at_lattice.linopt2
+            case LinoptType.LINOPT4:
+                orbit_func = at_lattice.find_orbit4
+                linopt_func = at_lattice.linopt4
+            case LinoptType.LINOPT6:
+                orbit_func = at_lattice.find_orbit6
+                linopt_func = at_lattice.linopt6
+
+        # Perform pyAT orbit calculation
+
+        orbit, _ = await self._loop.run_in_executor(
+            self._executor, partial(orbit_func, refpts=refpts, guess=self._orbit)
+        )
+        logging.info("Completed orbit calculation.")
+
+        # Perform pyAT linear optics calculation
+        _, beamdata, twiss = await self._loop.run_in_executor(
+            self._executor,
+            partial(
+                linopt_func,
+                refpts=refpts,
+                get_chrom=False,
+                orbit=orbit,
+                keep_lattice=True,
+            ),
+        )
+
+        full_twiss = numpy.zeros(len(refpts), dtype=twiss.dtype)
+        full_twiss[refpts] = twiss
+        logging.info("Completed linear optics calculation.")
+
+        tasks = []
+        dp_step = 1e-6
+
+        if sp.emittance:
+            tasks.append(
+                self._loop.run_in_executor(
+                    self._executor,
+                    partial(
+                        at_lattice.ohmi_envelope,
+                        orbit=orbit,
+                        keep_lattice=True,
+                    ),
+                )
+            )
+            logging.debug("Completed emittance calculation")
+        else:
+            emitdata = ()
+
+        if sp.radiation:
+            tasks.append(
+                self._loop.run_in_executor(
+                    self._executor,
+                    partial(
+                        at_lattice.get_radiation_integrals,
+                        twiss=full_twiss,
+                    ),
+                )
+            )
+            logging.debug("Completed radiation calculation")
+        else:
+            radint = ()
+
+        if sp.chromaticity:
+            tasks.append(
+                self._loop.run_in_executor(
+                    self._executor, partial(at_lattice_4d.get_tune, dp=0.0)
+                )
+            )
+            tasks.append(
+                self._loop.run_in_executor(
+                    self._executor, partial(at_lattice_4d.get_tune, dp=dp_step)
+                )
+            )
+
+        emitdata, radint, tunes_0, tunes_dp = await asyncio.gather(*tasks)
+
+        chrom = (tunes_dp - tunes_0) / dp_step
+        beamdata["chromaticity"] = numpy.append(chrom, 0.0)
+
+        logging.debug("All calculation complete.")
+
+        return LatticeData(
+            full_twiss, beamdata.tune, beamdata.chromaticity, emitdata, radint
+        ), orbit
 
     def queue_set(self, func, field, value):
         """Add a change to the queue, to be applied when the queue is emptied.
@@ -393,48 +403,37 @@ class ATSimulator:
             at.AtWarning: any error or exception that was raised in the thread,
                            but as a warning.
         """
-        with ProcessPoolExecutor(
-            max_workers=1, initializer=init_outer_worker
-        ) as executor:
-            while not self._quit_thread.is_set():
-                if not self._paused.is_set():
-                    await asyncio.wait_for(self._do_calc.wait(), None)
-                    self._do_calc.clear()
-                    logging.info("Recalculating simulation with new setpoints.")
-                    # try:
-                    (
-                        self._lattice_data,
-                        self._last_orbit,
-                    ) = await self._loop.run_in_executor(
-                        executor,
-                        calculate_optics,
-                        self._at_lat,
-                        self._rp,
-                        self._last_orbit,
-                        self._sim_params,
-                    )
+        while not self._quit_thread.is_set():
+            if not self._paused.is_set():
+                await asyncio.wait_for(self._do_calc.wait(), None)
+                self._do_calc.clear()
+                logging.info("Recalculating simulation with new setpoints.")
+                try:
+                    lattice_data, orbit = await self.calculate_optics(self._at_lat)
+                    self._good_lat = self._at_lat
+                    self._lattice_data = lattice_data
+                    self._orbit = orbit
                     logging.info("Finished calculation.")
-                    # except Exception as e:
-                    #     # If an error is found while doing the calculations we dont
-                    #     # update lattice data. TODO: We currently update the pvs
-                    #     # anyway but this wont do anything, so could be improved
-                    #     warn(at.AtWarning(e), stacklevel=1)
-                    #     logging.warning(
-                    #         "PVs will not be updated due to simulation exception"
-                    #     )
-                    #     raise e
-                    # Signal the up to date flag since the physics data is now up to
-                    # date. We do this before the callback is executed in case the
-                    # callback checks the flag.
-                    async with self._new_data_lock:
-                        self._up_to_date.set()
-                        logging.debug("Simulation up to date.")
-                        if callback is not None:
-                            logging.debug(
-                                f"Executing callback function: {callback.__name__}"
-                            )
-                            await callback()
-                            logging.debug("Callback completed.")
+                except Exception as e:
+                    # If an error is found while doing the calculations we dont
+                    # update lattice data. TODO: We currently update the pvs
+                    # anyway but this wont do anything, so could be improved
+                    at.warn(at.AtWarning(e), stacklevel=1)
+                    logging.warning(
+                        "PVs will not be updated due to simulation exception"
+                    )
+                # Signal the up to date flag since the physics data is now up to
+                # date. We do this before the callback is executed in case the
+                # callback checks the flag.
+                async with self._new_data_lock:
+                    self._up_to_date.set()
+                    logging.debug("Simulation up to date.")
+                    if callback is not None:
+                        logging.debug(
+                            f"Executing callback function: {callback.__name__}"
+                        )
+                        await callback()
+                        logging.debug("Callback completed.")
 
     def toggle_calculations(self):
         """Pause or unpause the physics calculations by setting or clearing the
