@@ -247,18 +247,18 @@ class ATSimulator:
         )
         self._lattice_change_queue.put_nowait((func, field, value))
 
-    async def _gather_one_sample(self):
-        """If the queue is empty Wait() yields until an item is added. When the
-        queue is not empty the oldest change will be removed and applied to the
-        AT lattice.
-        """
+    async def _pop_one_from_queue(self):
+        """Wait for and then asynchronously remove the first item from the queue."""
         if __debug__:
             logging.debug("Waiting for new item in queue")
         change = await self._lattice_change_queue.get()
         return change
 
-    async def _gather_many_samples(self):
-        """ """
+    async def _pop_many_from_queue(self, gather_cutoff_time):
+        """Empty items from the queue until empty or interrupted.
+
+        The first item is waited for asynchronously while consecutive items are removed
+        synchronously for improved performance."""
         changes = []
         changes.append(await self._gather_one_sample())
         while True:
@@ -299,7 +299,7 @@ class ATSimulator:
         changes = []
 
         while True:
-            changes.append(await self._gather_one_sample())
+            changes.append(await self._pop_one_from_queue())
             # lock is to stop us clearing the up to date flag while the callbacks run
             async with self._new_data_lock:
                 self._up_to_date.clear()
