@@ -260,7 +260,12 @@ class ATSimulator:
         The first item is waited for asynchronously while consecutive items are removed
         synchronously for improved performance."""
         changes = []
-        changes.append(await self._gather_one_sample())
+        try:
+            async with asyncio.timeout(gather_cutoff_time):
+                changes.append(await self._pop_one_from_queue())
+        except TimeoutError:
+            pass
+
         while True:
             try:
                 changes.append(self._lattice_change_queue.get_nowait())
@@ -308,13 +313,11 @@ class ATSimulator:
                         while True:
                             # Wait for the queue to build up before starting to empty it
                             await asyncio.sleep(0.01)
-                            try:
-                                # If no further items are added to the queue within the
-                                # cutoff time, process the gathered changes.
-                                async with asyncio.timeout(gather_cutoff_time):
-                                    changes.extend(await self._gather_many_samples())
-                            except TimeoutError:
-                                break
+                            # If no further items are added to the queue within the
+                            # cutoff time, process the gathered changes.
+                            changes.extend(
+                                await self._pop_many_from_queue(gather_cutoff_time)
+                            )
 
                 except TimeoutError:
                     logging.warning(
