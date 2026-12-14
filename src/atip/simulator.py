@@ -311,8 +311,6 @@ class ATSimulator:
                 try:
                     async with asyncio.timeout(max_gather_time):
                         while True:
-                            # Wait for the queue to build up before starting to empty it
-                            await asyncio.sleep(0.01)
                             # If no further items are added to the queue within the
                             # cutoff time, process the gathered changes.
                             new_changes = await self._pop_many_from_queue(
