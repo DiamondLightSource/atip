@@ -242,10 +242,10 @@ class ATSimulator:
             field (str): The field to be changed.
             value (float): The value to be set.
         """
+        self._lattice_change_queue.put_nowait((func, field, value))
         logging.debug(
             f"Added task to async queue. qsize={self._lattice_change_queue.qsize()}"
         )
-        self._lattice_change_queue.put_nowait((func, field, value))
 
     async def _pop_one_from_queue(self):
         """Wait for and then asynchronously remove the first item from the queue."""
@@ -264,7 +264,7 @@ class ATSimulator:
             async with asyncio.timeout(gather_cutoff_time):
                 changes.append(await self._pop_one_from_queue())
         except TimeoutError:
-            pass
+            return changes
 
         while True:
             try:
@@ -315,9 +315,13 @@ class ATSimulator:
                             await asyncio.sleep(0.01)
                             # If no further items are added to the queue within the
                             # cutoff time, process the gathered changes.
-                            changes.extend(
-                                await self._pop_many_from_queue(gather_cutoff_time)
+                            new_changes = await self._pop_many_from_queue(
+                                gather_cutoff_time
                             )
+                            if not new_changes:
+                                break
+                            else:
+                                changes.extend(new_changes)
 
                 except TimeoutError:
                     logging.warning(
