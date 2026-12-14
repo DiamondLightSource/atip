@@ -168,8 +168,13 @@ class ATSimulator:
     _paused: asyncio.Event
     _quit_thread: asyncio.Event
     _up_to_date: asyncio.Event
+    _do_calc: asyncio.Event
     _calculation_task: asyncio.Task
+    _queue_handler_task: asyncio.Task
     _new_data_lock: asyncio.Lock
+    _rp: ArrayLike
+    _at_lat: at.lattice_object.Lattice
+    _sim_params: SimParams
 
     @classmethod
     async def create(
