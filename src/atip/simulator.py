@@ -427,14 +427,14 @@ class ATSimulator:
                 self._resume_condition.notify_all()
 
     async def trigger_calculation(self):
-        """Unpause the physics calculations and add a null item to the queue to
-        trigger a recalculation.
+        """Trigger the physics calculations by setting the _do_calc event.
 
         .. Note:: This method does not wait for the recalculation to complete,
            that is up to the user.
         """
-        self.unpause_calculations()
-        self.queue_set(lambda *x: None, None, None)
+        await self.unpause_calculations()
+        self._up_to_date.clear()
+        self._do_calc.set()
 
     async def wait_for_calculations(self, timeout=10):
         """Wait until the physics calculations have taken account of all
