@@ -166,6 +166,7 @@ class ATSimulator:
     _loop: asyncio.BaseEventLoop
     _lattice_change_queue: asyncio.Queue
     _paused: asyncio.Event
+    _resume_condition: asyncio.Condition
     _quit_thread: asyncio.Event
     _up_to_date: asyncio.Event
     _do_calc: asyncio.Event
@@ -222,6 +223,7 @@ class ATSimulator:
         atsim._loop = asyncio.get_event_loop()  # TODO: check a loop is running
         atsim._lattice_change_queue = asyncio.Queue()
         atsim._paused = asyncio.Event()
+        atsim._resume_condition = asyncio.Condition()
         atsim._quit_thread = asyncio.Event()
         atsim._do_calc = asyncio.Event()
         atsim._up_to_date = asyncio.Event()
@@ -360,51 +362,53 @@ class ATSimulator:
         """
         logging.debug("Starting recalculation loop")
         while not self._quit_thread.is_set():
-            if not self._paused.is_set():
-                await asyncio.wait_for(self._do_calc.wait(), None)
-                self._do_calc.clear()
+            await asyncio.wait_for(self._do_calc.wait(), None)
+            if self._paused.is_set():
+                async with self._resume_condition:
+                    await self._resume_condition.wait_for(
+                        lambda: not self._paused.is_set()
+                    )
+            self._do_calc.clear()
 
-                logging.info("Recalculating simulation with new setpoints.")
-                with concurrent.futures.ProcessPoolExecutor() as pool:
-                    try:
-                        self._lattice_data = await self._loop.run_in_executor(
-                            pool,
-                            calculate_optics,
-                            self._at_lat,
-                            self._rp,
-                            self._sim_params,
-                        )
-                    except Exception as e:
-                        # If an error is found while doing the calculations we dont
-                        # update lattice data.
-                        warn(at.AtWarning(e), stacklevel=1)
-                        logging.warning(
-                            "PVs will not be updated due to simulation exception"
-                        )
-                        continue
+            logging.info("Recalculating simulation with new setpoints.")
+            with concurrent.futures.ProcessPoolExecutor() as pool:
+                try:
+                    self._lattice_data = await self._loop.run_in_executor(
+                        pool,
+                        calculate_optics,
+                        self._at_lat,
+                        self._rp,
+                        self._sim_params,
+                    )
+                except Exception as e:
+                    # If an error is found while doing the calculations we dont
+                    # update lattice data.
+                    warn(at.AtWarning(e), stacklevel=1)
+                    logging.warning(
+                        "PVs will not be updated due to simulation exception"
+                    )
+                    continue
 
-                async with self._new_data_lock:
-                    # Signal the up to date flag since the physics data is now up to
-                    # date, some callback check this flag.
-                    self._up_to_date.set()
-                    logging.debug("Simulation up to date.")
-                    if callback is not None:
-                        logging.debug(
-                            f"Executing callback function: {callback.__name__}"
-                        )
-                        await callback()
-                        logging.debug("Callback completed.")
+            async with self._new_data_lock:
+                # Signal the up to date flag since the physics data is now up to
+                # date, some callback check this flag.
+                self._up_to_date.set()
+                logging.debug("Simulation up to date.")
+                if callback is not None:
+                    logging.debug(f"Executing callback function: {callback.__name__}")
+                    await callback()
+                    logging.debug("Callback completed.")
 
-    def toggle_calculations(self):
+    async def toggle_calculations(self):
         """Pause or unpause the physics calculations by setting or clearing the
         _paused flag.
 
         .. Note:: This does not pause the emptying of the queue.
         """
         if self._paused.is_set():
-            self._paused.clear()
+            await self.unpause_calculations()
         else:
-            self._paused.set()
+            self.pause_calculations()
 
     def pause_calculations(self):
         """Pause the physics calculations by setting the _paused flag.
@@ -414,10 +418,13 @@ class ATSimulator:
         if not self._paused.is_set():
             self._paused.set()
 
-    def unpause_calculations(self):
-        """Unpause the physics calculations by clearing the _paused flag."""
+    async def unpause_calculations(self):
+        """Unpause the physics calculations by clearing the _paused flag and notifying
+        anyone waiting on the resume condition."""
         if self._paused.is_set():
             self._paused.clear()
+            async with self._resume_condition:
+                self._resume_condition.notify_all()
 
     async def trigger_calculation(self):
         """Unpause the physics calculations and add a null item to the queue to

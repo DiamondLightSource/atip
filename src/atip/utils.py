@@ -173,7 +173,7 @@ def get_sim_lattice(target):
     return get_atsim(target).get_at_lattice()
 
 
-def toggle_thread(target):
+async def toggle_thread(target):
     """Pause or unpause the ATSimulator calculation thread.
 
     Args:
@@ -183,7 +183,7 @@ def toggle_thread(target):
                                                         ATSimulator object can
                                                         be extracted.
     """
-    get_atsim(target).toggle_calculations()
+    await get_atsim(target).toggle_calculations()
 
 
 async def trigger_calc(target):
