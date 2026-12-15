@@ -70,6 +70,12 @@ def at_and_pytac_lattices(request):
     return lattices
 
 
+@pytest.fixture(scope="function")
+async def at_sim_lattice():
+    """Returns a pytac lattice with an attached ATSimulator object."""
+    return await atip.utils.loader("49")
+
+
 @pytest.fixture(scope="function", params=["I04"])
 def pytac_lattice(request):
     return load_csv.load(request.param, cs.ControlSystem())
