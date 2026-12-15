@@ -8,6 +8,7 @@ from pytac.exceptions import DataSourceException, FieldException
 from scipy.constants import speed_of_light
 
 import atip
+from atip.simulator import calculate_optics
 
 
 def _check_initial_phys_data(atsim, initial_phys_data):
@@ -156,8 +157,7 @@ async def test_ohmi_envelope_with_emittance_enabled(atsim):
     assert len(atsim._lattice_data.emittance) == 3
     assert atsim._sim_params.emittance
     # Check that ohmi_envelope is called when emittance is True
-    await atsim.trigger_calculation()
-    await atsim.wait_for_calculations()
+    calculate_optics(atsim._at_lat, atsim._rp, atsim._sim_params)
     atsim._at_lat.ohmi_envelope.assert_called_once()
 
 
@@ -165,12 +165,11 @@ async def test_ohmi_envelope_with_emittance_disabled(atsim):
     atsim._sim_params = atip.simulator.SimParams(emittance=False)
     assert not atsim._sim_params.emittance
     atsim._at_lat.ohmi_envelope = mock.Mock()
-    await atsim.trigger_calculation()
-    await atsim.wait_for_calculations()
+    lattice_data = calculate_optics(atsim._at_lat, atsim._rp, atsim._sim_params)
     # Check that ohmi_envelope isn't called when emittance is False and that
     # there isn't any emittance data
     atsim._at_lat.ohmi_envelope.assert_not_called()
-    assert len(atsim._lattice_data.emittance) == 0
+    assert len(lattice_data.emittance) == 0
 
 
 async def test_toggle_calculations_and_wait_for_calculations(atsim, initial_phys_data):
