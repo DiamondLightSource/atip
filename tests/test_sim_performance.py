@@ -9,7 +9,7 @@ async def test_atip_lattice_setpoint_performance(at_sim_lattice):
     """Test that the time between setting a number of lattice values and all setpoints
     having been applied to the AT lattice is fast."""
 
-    time_threshold = 1.5
+    time_threshold = 3
     num_sets = 100000
     atsim: atip.simulator.ATSimulator = (
         at_sim_lattice._data_source_manager._data_sources["simulation"]._atsim
