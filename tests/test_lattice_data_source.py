@@ -128,6 +128,6 @@ async def test_lat_get_value():
 @pytest.mark.parametrize(
     "field", ["not_a_field", 1, [], "BETA", ["x", "y"], "chromaticity_x", "dispersion"]
 )
-def test_lat_set_value_always_raises_HandleException(atlds, field):
+async def test_lat_set_value_always_raises_HandleException(atlds, field):
     with pytest.raises(HandleException):
-        atlds.set_value(field, 0)
+        await atlds.set_value(field, 0)

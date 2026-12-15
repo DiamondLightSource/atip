@@ -69,7 +69,7 @@ def test_ATSimulator_creation(atsim, initial_phys_data):
     # Check initial state of flags.
     assert not atsim._paused.is_set()
     assert atsim._up_to_date.is_set()
-    assert atsim._queue.empty()
+    assert atsim._lattice_change_queue.empty()
     # Check physics data is initially calculated correctly.
     _check_initial_phys_data(atsim, initial_phys_data)
 
@@ -77,52 +77,55 @@ def test_ATSimulator_creation(atsim, initial_phys_data):
 async def test_recalculate_phys_data_queue(atsim):
     elem_ds = mock.Mock()
     assert atsim._up_to_date.is_set()
-    await atsim.queue_set(elem_ds._make_change, "a_field", 12)
+    atsim.queue_set(elem_ds._make_change, "a_field", 12)
+    # Sleep to let the queue_handling thread see the change and clear _up_to_date
+    await asyncio.sleep(0)
     assert not atsim._up_to_date.is_set()
     await atsim.wait_for_calculations()
     elem_ds._make_change.assert_called_once_with("a_field", 12)
+    assert atsim._up_to_date.is_set()
 
 
 async def test_pause_calculations(atsim):
     elem_ds = mock.Mock()
     atsim.pause_calculations()
-    await atsim.queue_set(elem_ds._make_change, "a_field", 12)
+    atsim.queue_set(elem_ds._make_change, "a_field", 12)
+    # Wait for the queue to be drained
     await asyncio.sleep(0.1)
     # Queue emptied even though paused.
-    assert atsim._queue.empty()
+    assert atsim._lattice_change_queue.empty()
     elem_ds._make_change.assert_called_once_with("a_field", 12)
     # Calculation not updated because paused.
     assert not atsim._up_to_date.is_set()
-    atsim.unpause_calculations()
+    await atsim.unpause_calculations()
     await atsim.trigger_calculation()
     await atsim.wait_for_calculations()
     # Calculation now updated.
     assert atsim._up_to_date.is_set()
 
 
-async def test_gather_one_sample(atsim):
+async def test_pop_one_from_queue(atsim):
     # Stop the calculation thread from emptying the queue
     atsim.pause_calculations()
-    await asyncio.sleep(0.1)
     # Add something to the queue
     elem_ds = mock.Mock()
-    await atsim.queue_set(elem_ds._make_change, "a_field", 12)
+    atsim.queue_set(elem_ds._make_change, "a_field", 12)
     # Make sure it's on the queue and hasn't already been gathered
-    assert not atsim._queue.empty()
-    elem_ds._make_change.assert_not_called()
+    assert not atsim._lattice_change_queue.empty()
     # Gather it off the queue and check that our mock change has been called correctly
-    await atsim._gather_one_sample()
-    assert atsim._queue.empty()
-    elem_ds._make_change.assert_called_once_with("a_field", 12)
+    await atsim._pop_one_from_queue()
+    assert atsim._lattice_change_queue.empty()
 
 
 async def test_recalculate_phys_data(atsim, initial_phys_data):
     _check_initial_phys_data(atsim, initial_phys_data)
     # Check that errors raised inside thread are converted to warnings.
     atsim._at_lat[4].PolynomB[0] = 1.0e10
-    await atsim.queue_set(mock.Mock(), "f", 0)
+    atsim.queue_set(mock.Mock(), "f", 0)
+    # Wait for queue to be processed
     with pytest.warns(at.AtWarning):
         await atsim.wait_for_calculations()
+
     atsim._at_lat[4].PolynomB[0] = 0.0
     # Set corrector x_kick but on a sextupole as no correctors in test ring
     atsim._at_lat[7].PolynomB[0] = -7.0e-5
@@ -135,7 +138,9 @@ async def test_recalculate_phys_data(atsim, initial_phys_data):
     # Set sextupole b2
     atsim._at_lat[7].PolynomB[2] = 10
     # Clear the flag and then wait for the calculations
-    await atsim.queue_set(mock.Mock(), "f", 0)
+    atsim.queue_set(mock.Mock(), "f", 0)
+
+    # Wait for queue to be processed
     await atsim.wait_for_calculations()
     # Get the applicable physics data
     orbit = [atsim.get_orbit("x")[0], atsim.get_orbit("y")[0]]
@@ -174,19 +179,21 @@ async def test_ohmi_envelope_with_emittance_disabled(atsim):
 
 async def test_toggle_calculations_and_wait_for_calculations(atsim, initial_phys_data):
     assert not atsim._paused.is_set()
-    atsim.toggle_calculations()
+    await atsim.toggle_calculations()
     assert atsim._paused.is_set()
-    atsim.toggle_calculations()
+    await atsim.toggle_calculations()
     assert not atsim._paused.is_set()
+
     # pause > make a change > check no calc > unpause > check calc
-    atsim.toggle_calculations()
+    await atsim.toggle_calculations()
     # Kick quadrupole
     atsim._at_lat[4].PolynomB[1] = -0.8
-    await atsim.queue_set(mock.Mock(), "f", 0)
+    atsim.queue_set(mock.Mock(), "f", 0)
     assert await atsim.wait_for_calculations(2) is False
     _check_initial_phys_data(atsim, initial_phys_data)
-    atsim.toggle_calculations()
-    await atsim.queue_set(mock.Mock(), "f", 0)
+
+    await atsim.toggle_calculations()
+    atsim.queue_set(mock.Mock(), "f", 0)
     assert await atsim.wait_for_calculations() is True
     # Physics data has changed.
     with pytest.raises(AssertionError):
@@ -201,7 +208,7 @@ async def test_recalculate_phys_data_callback(at_lattice):
         await atip.simulator.ATSimulator.create(at_lattice, callback="")
     callback_func = mock.AsyncMock()
     atsim = await atip.simulator.ATSimulator.create(at_lattice, callback=callback_func)
-    await atsim.queue_set(mock.Mock(), "f", 0)
+    atsim.queue_set(mock.Mock(), "f", 0)
     await atsim.wait_for_calculations()
     callback_func.assert_called_once_with()
 

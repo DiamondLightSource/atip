@@ -190,7 +190,7 @@ async def test_elem_set_orbit_raises_HandleException(at_elem, field):
 
 @pytest.mark.parametrize("field", ["x_kick", "y_kick", "a1", "b0", "b1", "b2", "f"])
 async def test_elem_set_value_adds_changes_to_queue(at_elem, field):
-    atsim = mock.AsyncMock()
+    atsim = mock.Mock()
     ateds = atip.sim_data_sources.ATElementDataSource(at_elem, 1, atsim, [field])
     await ateds.set_value(field, 1)
     assert len(atsim.queue_set.mock_calls) == 1
