@@ -98,10 +98,6 @@ def lattice_filepath(request):
 @pytest.fixture()
 async def atsim(at_lattice):
     atsim = await atip.simulator.ATSimulator.create(at_lattice)
-    # We must mock run_in_executor to allow it to work with other mocked objects
-    atsim._loop.run_in_executor = mock.AsyncMock(
-        side_effect=lambda pool, func, *args: func(*args)
-    )
     return atsim
 
 
