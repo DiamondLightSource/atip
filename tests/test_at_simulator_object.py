@@ -194,11 +194,15 @@ async def test_toggle_calculations_and_wait_for_calculations(atsim, initial_phys
     # Kick quadrupole
     atsim._at_lat[4].PolynomB[1] = -0.8
     atsim.queue_set(mock.Mock(), "f", 0)
+    await asyncio.sleep(0)
+
     assert await atsim.wait_for_calculations(2) is False
     _check_initial_phys_data(atsim, initial_phys_data)
 
     await atsim.toggle_calculations()
     atsim.queue_set(mock.Mock(), "f", 0)
+    await asyncio.sleep(0)
+
     assert await atsim.wait_for_calculations() is True
     # Physics data has changed.
     with pytest.raises(AssertionError):
@@ -214,6 +218,7 @@ async def test_recalculate_phys_data_callback(at_lattice):
     callback_func = mock.AsyncMock()
     atsim = await atip.simulator.ATSimulator.create(at_lattice, callback=callback_func)
     atsim.queue_set(mock.Mock(), "f", 0)
+    await asyncio.sleep(0)
     await atsim.wait_for_calculations()
     callback_func.assert_called_once_with()
 
