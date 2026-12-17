@@ -13,7 +13,10 @@ from numpy.typing import ArrayLike
 from pytac.exceptions import DataSourceException, FieldException
 from scipy.constants import speed_of_light
 
+MAX_QUEUE_GATHER_TIME = 1  # seconds
+QUEUE_GATHER_CUTOFF = 0.01  # seconds
 QUEUE_POP_BATCH_SIZE = 1000
+
 
 class LinoptType(StrEnum):
     LINOPT2 = auto()
@@ -257,18 +260,20 @@ class ATSimulator:
         change = await self._lattice_change_queue.get()
         return change
 
-    async def _pop_many_from_queue(self, gather_cutoff_time):
+    async def _pop_many_from_queue(self):
         """Empty items from the queue until empty or interrupted.
 
         The first item is waited for asynchronously while consecutive items are removed
         synchronously for improved performance."""
         changes = []
         try:
-            async with asyncio.timeout(gather_cutoff_time):
+            async with asyncio.timeout(QUEUE_GATHER_CUTOFF):
                 changes.append(await self._pop_one_from_queue())
         except TimeoutError:
             return changes
 
+        # We must batch the removal of items to allow the MAX_QUEUE_GATHER_TIME
+        # timeout to trigger at the next yield point if applicable.
         while len(changes) < QUEUE_POP_BATCH_SIZE:
             try:
                 changes.append(self._lattice_change_queue.get_nowait())
@@ -295,15 +300,13 @@ class ATSimulator:
         """Handles removing items from the queue of requested lattice changes and
         processing them.
 
-        The first two items to arrive on the queue are waited for asynchronosly,
-        additional items are removed synchrononusly to improve performance. Items
+        The first two items to arrive on the queue are waited for asynchronously,
+        additional items are removed synchronously to improve performance. Items
         removed from the queue are stored in a local list; periodically we stop
         removing items from the queue and execute all changes in the list. After
         executing the changes, we signal an event to tell the recalculation thread
         to run. Ran as a never ending asyncio task.
         """
-        max_gather_time = 1  # seconds
-        gather_cutoff_time = 0.01  # seconds
         changes = []
 
         while True:
@@ -312,21 +315,18 @@ class ATSimulator:
             async with self._new_data_lock:
                 self._up_to_date.clear()
                 try:
-                    async with asyncio.timeout(max_gather_time):
+                    async with asyncio.timeout(MAX_QUEUE_GATHER_TIME):
                         while True:
                             # If no further items are added to the queue within the
                             # cutoff time, process the gathered changes.
-                            new_changes = await self._pop_many_from_queue(
-                                gather_cutoff_time
-                            )
+                            new_changes = await self._pop_many_from_queue()
                             if not new_changes:
                                 break
-                            else:
-                                changes.extend(new_changes)
+                            changes.extend(new_changes)
 
                 except TimeoutError:
                     logging.warning(
-                        f"Forcing recalculation after {max_gather_time} seconds."
+                        f"Forcing recalculation after {MAX_QUEUE_GATHER_TIME} seconds."
                         "Some requested simulation changes may have been lost."
                     )
 

@@ -202,9 +202,11 @@ async def trigger_calc(target):
     print("Recalculation manually triggered.")
 
 
-async def test_atip():
+async def test_atip() -> bool:
     """Perform a series of lattice sets and print the results to stdout to demonstrate
-    that atip is functional."""
+    that atip is functional.
+
+    Returns: True if test completes."""
     print("Starting atip test.")
 
     # Load the DIAD lattice from Pytac.
