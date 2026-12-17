@@ -36,6 +36,7 @@ dev = [
     "pytest",
     "pytest-cov",
     "pytest-asyncio",
+    "pytest-mock",
     "testfixtures",
     "ruff",
     "sphinx-autobuild",

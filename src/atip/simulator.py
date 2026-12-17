@@ -326,7 +326,7 @@ class ATSimulator:
 
                 except TimeoutError:
                     logging.warning(
-                        f"Forcing recalculation after {MAX_QUEUE_GATHER_TIME} seconds."
+                        f"Forcing recalculation after {MAX_QUEUE_GATHER_TIME} seconds. "
                         "Some requested simulation changes may have been lost."
                     )
 
