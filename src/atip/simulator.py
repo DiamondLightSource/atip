@@ -13,6 +13,7 @@ from numpy.typing import ArrayLike
 from pytac.exceptions import DataSourceException, FieldException
 from scipy.constants import speed_of_light
 
+QUEUE_POP_BATCH_SIZE = 1000
 
 class LinoptType(StrEnum):
     LINOPT2 = auto()
@@ -268,7 +269,7 @@ class ATSimulator:
         except TimeoutError:
             return changes
 
-        while True:
+        while len(changes) < QUEUE_POP_BATCH_SIZE:
             try:
                 changes.append(self._lattice_change_queue.get_nowait())
             except asyncio.QueueEmpty:
