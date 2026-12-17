@@ -55,8 +55,8 @@ async def test_queue_handler_max_timeout_expired(atsim, caplog):
         await asyncio.sleep(set_interval)
 
     assert (
-        f"Forcing recalculation after {MAX_QUEUE_GATHER_TIME} seconds. Some requested "
-        "simulation changes may have been lost." in caplog.messages
+        f"Forcing recalculation after {MAX_QUEUE_GATHER_TIME} seconds."
+        in caplog.messages
     )
 
     # Allow some time for any sets which werent processed before the timeout expired,
