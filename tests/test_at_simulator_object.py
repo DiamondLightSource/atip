@@ -121,8 +121,11 @@ async def test_recalculate_phys_data(atsim, initial_phys_data):
     _check_initial_phys_data(atsim, initial_phys_data)
     # Check that errors raised inside thread are converted to warnings.
     atsim._at_lat[4].PolynomB[0] = 1.0e10
-    atsim.queue_set(mock.Mock(), "f", 0)
-    # Wait for queue to be processed
+
+    # Set required flags to make the recalculation happen
+    atsim._up_to_date.clear()
+    atsim._do_calc.set()
+
     with pytest.warns(at.AtWarning):
         await atsim.wait_for_calculations()
 
@@ -137,11 +140,13 @@ async def test_recalculate_phys_data(atsim, initial_phys_data):
     atsim._at_lat[10].PolynomA[1] = 2.25e-3
     # Set sextupole b2
     atsim._at_lat[7].PolynomB[2] = 10
-    # Clear the flag and then wait for the calculations
-    atsim.queue_set(mock.Mock(), "f", 0)
+
+    atsim._up_to_date.clear()
+    atsim._do_calc.set()
 
     # Wait for queue to be processed
     await atsim.wait_for_calculations()
+
     # Get the applicable physics data
     orbit = [atsim.get_orbit("x")[0], atsim.get_orbit("y")[0]]
     chrom = [atsim.get_chromaticity("x"), atsim.get_chromaticity("y")]
