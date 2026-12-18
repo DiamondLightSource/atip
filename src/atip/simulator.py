@@ -13,6 +13,10 @@ from numpy.typing import ArrayLike
 from pytac.exceptions import DataSourceException, FieldException
 from scipy.constants import speed_of_light
 
+MAX_QUEUE_GATHER_TIME = 1  # seconds
+QUEUE_GATHER_CUTOFF = 0.01  # seconds
+QUEUE_POP_BATCH_SIZE = 1000
+
 
 class LinoptType(StrEnum):
     LINOPT2 = auto()
@@ -148,11 +152,13 @@ class ATSimulator:
                                physics calculations.
            _lattice_data (LatticeData): calculated physics data
                               function linopt (see at.lattice.linear.py).
-           _queue (asyncio.Queue): A queue of changes to be applied to
-                                          the centralised lattice on the next
-                                          recalculation cycle.
-           _paused (asyncio.Event): A flag used to temporarily pause the
+           _lattice_change_queue (asyncio.Queue): A queue of changes to be
+                                        applied to the centralised lattice on the
+                                        next recalculation cycle.
+           _pause (asyncio.Event): An event used to temporarily pause the
                                       physics calculations.
+           _resume (asyncio.Event): An event used to resume the physics
+                                      calculations.
            _calculation_task (asyncio.Task): A task to check the queue
                                         for new changes to the AT
                                         lattice and recalculate the
@@ -164,12 +170,18 @@ class ATSimulator:
     """
 
     _loop: asyncio.BaseEventLoop
-    _queue: asyncio.Queue
-    _paused: asyncio.Event
+    _lattice_change_queue: asyncio.Queue
+    _pause: asyncio.Event
+    _resume: asyncio.Event
     _quit_thread: asyncio.Event
     _up_to_date: asyncio.Event
+    _do_calc: asyncio.Event
     _calculation_task: asyncio.Task
+    _queue_handler_task: asyncio.Task
     _new_data_lock: asyncio.Lock
+    _rp: ArrayLike
+    _at_lat: at.lattice_object.Lattice
+    _sim_params: SimParams
 
     @classmethod
     async def create(
@@ -215,19 +227,22 @@ class ATSimulator:
         )
 
         atsim._loop = asyncio.get_event_loop()  # TODO: check a loop is running
-        atsim._queue = asyncio.Queue()
-        atsim._paused = asyncio.Event()
+        atsim._lattice_change_queue = asyncio.Queue()
+        atsim._pause = asyncio.Event()
+        atsim._resume = asyncio.Event()
         atsim._quit_thread = asyncio.Event()
+        atsim._do_calc = asyncio.Event()
         atsim._up_to_date = asyncio.Event()
         atsim._up_to_date.set()
         atsim._new_data_lock = asyncio.Lock()
 
+        atsim._queue_handler_task = asyncio.create_task(atsim._queue_handler_loop())
         atsim._calculation_task = asyncio.create_task(
-            atsim._recalculate_phys_data(callback)
-        )  # This task should last the lifetime of the program
+            atsim._recalculate_phys_data_loop(callback)
+        )
         return atsim
 
-    async def queue_set(self, func, field, value):
+    def queue_set(self, func, field, value):
         """Add a change to the queue, to be applied when the queue is emptied.
 
         Args:
@@ -235,26 +250,38 @@ class ATSimulator:
             field (str): The field to be changed.
             value (float): The value to be set.
         """
-        async with self._new_data_lock:
-            # Clear first otherwise it is possible to yield to another thread which will
-            # then think the lattice is up to date with the most recently accepted caput
-            # /lattice.set_value. when it isnt.
-            self._up_to_date.clear()
-            await self._queue.put((func, field, value))
-            # If this flag gets cleared while we are recalculating, then it can cause
-            # everything to lock, so we setup a lock between this function and the
-            # recalculate function
-            logging.debug(f"Added task to async queue. qsize={self._queue.qsize()}")
+        self._lattice_change_queue.put_nowait((func, field, value))
+        logging.debug(
+            f"Added task to async queue. qsize={self._lattice_change_queue.qsize()}"
+        )
 
-    async def _gather_one_sample(self):
-        """If the queue is empty Wait() yields until an item is added. When the
-        queue is not empty the oldest change will be removed and applied to the
-        AT lattice.
-        """
-        logging.debug("Waiting for new item in queue")
-        apply_change_method, field, value = await self._queue.get()
-        apply_change_method(field, value)
-        logging.debug("Processed item from queue")
+    async def _pop_one_from_queue(self):
+        """Wait for and then asynchronously remove the first item from the queue."""
+        if __debug__:
+            logging.debug("Waiting for new item in queue")
+        change = await self._lattice_change_queue.get()
+        return change
+
+    async def _pop_many_from_queue(self):
+        """Empty items from the queue until empty or interrupted.
+
+        The first item is waited for asynchronously while consecutive items are removed
+        synchronously for improved performance."""
+        changes = []
+        try:
+            async with asyncio.timeout(QUEUE_GATHER_CUTOFF):
+                changes.append(await self._pop_one_from_queue())
+        except TimeoutError:
+            return changes
+
+        # We must batch the removal of items to allow the MAX_QUEUE_GATHER_TIME
+        # timeout to trigger at the next yield point if applicable.
+        while len(changes) < QUEUE_POP_BATCH_SIZE:
+            try:
+                changes.append(self._lattice_change_queue.get_nowait())
+            except asyncio.QueueEmpty:
+                break
+        return changes
 
     async def cancel_calculation_task(self, timeout=10):
         """Quit the calculation thread after the current loop is complete."""
@@ -271,14 +298,56 @@ class ATSimulator:
         for task in tasks:
             await task.cancel()
 
-    async def _recalculate_phys_data(self, callback):
-        """Run as a never ending asyncio task. Recalculates the physics
-        data dependent on the status of the '_paused' flag and the length of
-        the queue. The calculations only take place if '_paused' is False and
-        there are one or more changes on the queue. After doing the recalculations,
-        we set _up_to_date flag to signal this and run any passed callback functions.
-        For VIRTAC, the passed callback is ATIPServer.update_pvs which updates all
-        softioc PVs with the fresh data.
+    async def _queue_handler_loop(self) -> None:
+        """Handles removing items from the queue of requested lattice changes and
+        processing them.
+
+        The first two items to arrive on the queue are waited for asynchronously,
+        additional items are removed synchronously to improve performance. Items
+        removed from the queue are stored in a local list; periodically we stop
+        removing items from the queue and execute all changes in the list. After
+        executing the changes, we signal an event to tell the recalculation thread
+        to run. Ran as a never ending asyncio task.
+        """
+        changes = []
+
+        while True:
+            changes.append(await self._pop_one_from_queue())
+            # lock is to stop us clearing the up to date flag while the callbacks run
+            async with self._new_data_lock:
+                self._up_to_date.clear()
+                try:
+                    async with asyncio.timeout(MAX_QUEUE_GATHER_TIME):
+                        while True:
+                            # If no further items are added to the queue within the
+                            # cutoff time, process the gathered changes.
+                            new_changes = await self._pop_many_from_queue()
+                            if not new_changes:
+                                break
+                            changes.extend(new_changes)
+
+                except TimeoutError:
+                    logging.warning(
+                        f"Forcing recalculation after {MAX_QUEUE_GATHER_TIME} seconds."
+                    )
+
+                finally:
+                    logging.debug(f"Processing {len(changes)} items from queue")
+                    while changes:
+                        func, field, val = changes.pop()
+                        func(field, val)
+                    self._do_calc.set()
+
+    async def _recalculate_phys_data_loop(self, callback) -> None:
+        """Recalculate physics data using the current lattice settings and execute the
+        supplied callback.
+
+        Ran as a never ending asyncio task. Waits for the '_do_calc' event to be set
+        and then recalculates the physics data using the current values stored in the
+        lattice. The calculations only take place if the '_pause' event is not set.
+        After doing the recalculations, we set the '_up_to_date' event and run any
+        passed callback functions. For VIRTAC, the passed callback is
+        ATIPServer.update_pvs which updates all softioc PVs with the fresh data.
 
         .. Note:: If an error or exception is raised in the running thread then
            it does not continue running so subsequent calculations are not
@@ -295,75 +364,80 @@ class ATSimulator:
         """
         logging.debug("Starting recalculation loop")
         while not self._quit_thread.is_set():
-            await self._gather_one_sample()
-            while not self._queue.empty():
-                await self._gather_one_sample()
-            logging.debug("Recaulculating simulation with new setpoints.")
-            if not self._paused.is_set():
-                async with self._new_data_lock:
-                    with concurrent.futures.ProcessPoolExecutor() as pool:
-                        try:
-                            self._lattice_data = await self._loop.run_in_executor(
-                                pool,
-                                calculate_optics,
-                                self._at_lat,
-                                self._rp,
-                                self._sim_params,
-                            )
-                        except Exception as e:
-                            # If an error is found while doing the calculations we dont
-                            # update lattice data. TODO: We currently update the pvs
-                            # anyway but this wont do anything, so could be improved
-                            warn(at.AtWarning(e), stacklevel=1)
-                            logging.warning(
-                                "PVs will not be updated due to simulation exception"
-                            )
-                            continue
-                    # Signal the up to date flag since the physics data is now up to
-                    # date. We do this before the callback is executed in case the
-                    # callback checks the flag.
-                    self._up_to_date.set()
-                    logging.debug("Simulation up to date.")
-                    if callback is not None:
-                        logging.debug(
-                            f"Executing callback function: {callback.__name__}"
-                        )
-                        await callback()
-                        logging.debug("Callback completed.")
+            await asyncio.wait_for(self._do_calc.wait(), None)
+            if self._pause.is_set():
+                await asyncio.wait_for(self._resume.wait(), None)
+            self._do_calc.clear()
 
-    def toggle_calculations(self):
+            logging.info("Recalculating simulation with new setpoints.")
+            with concurrent.futures.ProcessPoolExecutor() as pool:
+                try:
+                    self._lattice_data = await self._loop.run_in_executor(
+                        pool,
+                        calculate_optics,
+                        self._at_lat,
+                        self._rp,
+                        self._sim_params,
+                    )
+                except Exception as e:
+                    # If an error is found while doing the calculations we dont
+                    # update lattice data.
+                    warn(at.AtWarning(e), stacklevel=1)
+                    logging.warning(
+                        "PVs will not be updated due to simulation exception"
+                    )
+                    continue
+
+            async with self._new_data_lock:
+                # Signal the up to date flag since the physics data is now up to
+                # date, some callback check this flag.
+                self._up_to_date.set()
+                logging.debug("Simulation up to date.")
+                if callback is not None:
+                    logging.debug(f"Executing callback function: {callback.__name__}")
+                    await callback()
+                    logging.debug("Callback completed.")
+
+    async def toggle_calculations(self):
         """Pause or unpause the physics calculations by setting or clearing the
-        _paused flag.
+        _pause event.
 
         .. Note:: This does not pause the emptying of the queue.
         """
-        if self._paused.is_set():
-            self._paused.clear()
+        if self._pause.is_set():
+            await self.unpause_calculations()
         else:
-            self._paused.set()
+            self.pause_calculations()
 
     def pause_calculations(self):
-        """Pause the physics calculations by setting the _paused flag.
+        """Pause the physics calculations by setting the _pause event.
 
         .. Note:: This does not pause the emptying of the queue.
         """
-        if not self._paused.is_set():
-            self._paused.set()
+        if self._resume.is_set():
+            self._resume.clear()
 
-    def unpause_calculations(self):
-        """Unpause the physics calculations by clearing the _paused flag."""
-        if self._paused.is_set():
-            self._paused.clear()
+        if not self._pause.is_set():
+            self._pause.set()
+
+    async def unpause_calculations(self):
+        """Unpause the physics calculations by clearing the _pause event and notifying
+        anyone waiting on the resume condition."""
+        if self._pause.is_set():
+            self._pause.clear()
+
+        if not self._resume.is_set():
+            self._resume.set()
 
     async def trigger_calculation(self):
-        """Unpause the physics calculations and add a null item to the queue to
-        trigger a recalculation.
+        """Trigger the physics calculations by setting the _do_calc event.
 
         .. Note:: This method does not wait for the recalculation to complete,
            that is up to the user.
         """
-        self.unpause_calculations()
-        await self.queue_set(lambda *x: None, None, None)
+        await self.unpause_calculations()
+        self._up_to_date.clear()
+        self._do_calc.set()
 
     async def wait_for_calculations(self, timeout=10):
         """Wait until the physics calculations have taken account of all

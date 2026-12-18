@@ -70,6 +70,12 @@ def at_and_pytac_lattices(request):
     return lattices
 
 
+@pytest.fixture(scope="function")
+async def at_sim_lattice():
+    """Returns a pytac lattice with an attached ATSimulator object."""
+    return await atip.utils.loader("49")
+
+
 @pytest.fixture(scope="function", params=["I04"])
 def pytac_lattice(request):
     return load_csv.load(request.param, cs.ControlSystem())
@@ -92,10 +98,6 @@ def lattice_filepath(request):
 @pytest.fixture()
 async def atsim(at_lattice):
     atsim = await atip.simulator.ATSimulator.create(at_lattice)
-    # We must mock run_in_executor to allow it to work with other mocked objects
-    atsim._loop.run_in_executor = mock.AsyncMock(
-        side_effect=lambda pool, func, *args: func(*args)
-    )
     return atsim
 
 

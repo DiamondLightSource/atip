@@ -5,9 +5,11 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "atip"
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
 ]
 description = "Accelerator Toolbox Interface for Pytac"
 dependencies = [
@@ -36,6 +38,7 @@ dev = [
     "pytest",
     "pytest-cov",
     "pytest-asyncio",
+    "pytest-mock",
     "testfixtures",
     "ruff",
     "sphinx-autobuild",
@@ -75,6 +78,7 @@ filterwarnings = "error"
 # Doctest python code in docs, python code in src docstrings, test functions in tests
 testpaths = "docs src tests"
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.coverage.run]
 data_file = "/tmp/atip.coverage"

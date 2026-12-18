@@ -173,7 +173,7 @@ def get_sim_lattice(target):
     return get_atsim(target).get_at_lattice()
 
 
-def toggle_thread(target):
+async def toggle_thread(target):
     """Pause or unpause the ATSimulator calculation thread.
 
     Args:
@@ -183,7 +183,7 @@ def toggle_thread(target):
                                                         ATSimulator object can
                                                         be extracted.
     """
-    get_atsim(target).toggle_calculations()
+    await get_atsim(target).toggle_calculations()
 
 
 async def trigger_calc(target):
@@ -202,7 +202,13 @@ async def trigger_calc(target):
     print("Recalculation manually triggered.")
 
 
-async def test_atip():
+async def test_atip() -> bool:
+    """Perform a series of lattice sets and print the results to stdout to demonstrate
+    that atip is functional.
+
+    Returns: True if test completes."""
+    print("Starting atip test.")
+
     # Load the DIAD lattice from Pytac.
     lat = pytac.load_csv.load("DIAD")
     await atip.load_sim.load_from_filepath(lat, "../atip/src/atip/rings/DIAD.mat")
@@ -213,10 +219,13 @@ async def test_atip():
 
     # Get the first horizontal corrector magnet and set its current to 1A.
     hcor1 = lat.get_elements("HSTR")[0]
-    while True:
+    for _ in range(5):
         kick: float = random.uniform(0, 2)
         print(f"Applying x_kick of {kick}")
         await hcor1.set_value("x_kick", kick, units=pytac.ENG)
         # Now the x beam position has changed.
         print(f"New data: {await lat.get_value('x')}")
         await asyncio.sleep(1)
+
+    print("Test completed successfully.")
+    return True

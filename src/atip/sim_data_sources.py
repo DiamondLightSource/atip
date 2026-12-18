@@ -180,7 +180,7 @@ class ATElementDataSource(pytac.data_source.DataSource):
         """
         if field in self._fields:
             if field in self._set_field_funcs.keys():
-                await self._atsim.queue_set(self._make_change, field, value)
+                self._atsim.queue_set(self._make_change, field, value)
             else:
                 raise HandleException(
                     f"Field {field} cannot be set on element data source {self}."
@@ -463,7 +463,7 @@ class ATLatticeDataSource(pytac.data_source.DataSource):
                 f"Lattice data source {self} does not have field {field}"
             )
 
-    def set_value(self, field, value, throw=None):
+    async def set_value(self, field, value, throw=None):
         """Set the value for a field.
 
         .. Note:: Currently, a HandleException is always raised.
