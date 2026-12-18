@@ -66,8 +66,11 @@ def _check_initial_phys_data(atsim, initial_phys_data):
 
 
 def test_ATSimulator_creation(atsim, initial_phys_data):
-    # Check initial state of flags.
-    assert not atsim._paused.is_set()
+    # Check initial state of events and locks.
+    assert not atsim._pause.is_set()
+    assert not atsim._resume.is_set()
+    assert not atsim._do_calc.is_set()
+    assert not atsim._new_data_lock.locked()
     assert atsim._up_to_date.is_set()
     assert atsim._lattice_change_queue.empty()
     # Check physics data is initially calculated correctly.
