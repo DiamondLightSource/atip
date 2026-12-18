@@ -25,9 +25,9 @@ async def test_loader():
 
 
 async def test_toggle_thread(atsim):
-    assert not atsim._paused.is_set()
+    assert not atsim._pause.is_set()
     await atip.utils.toggle_thread(atsim)
-    assert atsim._paused.is_set()
+    assert atsim._pause.is_set()
 
 
 async def test_trigger_calc(atsim):

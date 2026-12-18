@@ -183,11 +183,11 @@ async def test_ohmi_envelope_with_emittance_disabled(atsim):
 
 
 async def test_toggle_calculations_and_wait_for_calculations(atsim, initial_phys_data):
-    assert not atsim._paused.is_set()
+    assert not atsim._pause.is_set()
     await atsim.toggle_calculations()
-    assert atsim._paused.is_set()
+    assert atsim._pause.is_set()
     await atsim.toggle_calculations()
-    assert not atsim._paused.is_set()
+    assert not atsim._pause.is_set()
 
     # pause > make a change > check no calc > unpause > check calc
     await atsim.toggle_calculations()

@@ -155,7 +155,9 @@ class ATSimulator:
            _lattice_change_queue (asyncio.Queue): A queue of changes to be
                                         applied to the centralised lattice on the
                                         next recalculation cycle.
-           _paused (asyncio.Event): A flag used to temporarily pause the
+           _pause (asyncio.Event): An event used to temporarily pause the
+                                      physics calculations.
+           _resume (asyncio.Event): An event used to temporarily pause the
                                       physics calculations.
            _calculation_task (asyncio.Task): A task to check the queue
                                         for new changes to the AT
@@ -169,8 +171,8 @@ class ATSimulator:
 
     _loop: asyncio.BaseEventLoop
     _lattice_change_queue: asyncio.Queue
-    _paused: asyncio.Event
-    _resume_condition: asyncio.Condition
+    _pause: asyncio.Event
+    _resume: asyncio.Event
     _quit_thread: asyncio.Event
     _up_to_date: asyncio.Event
     _do_calc: asyncio.Event
@@ -226,8 +228,8 @@ class ATSimulator:
 
         atsim._loop = asyncio.get_event_loop()  # TODO: check a loop is running
         atsim._lattice_change_queue = asyncio.Queue()
-        atsim._paused = asyncio.Event()
-        atsim._resume_condition = asyncio.Condition()
+        atsim._pause = asyncio.Event()
+        atsim._resume = asyncio.Event()
         atsim._quit_thread = asyncio.Event()
         atsim._do_calc = asyncio.Event()
         atsim._up_to_date = asyncio.Event()
@@ -342,7 +344,7 @@ class ATSimulator:
 
         Ran as a never ending asyncio task. Waits for the '_do_calc' event to be set
         and then recalculates the physics data using the current values stored in the
-        lattice. The calculations only take place if the '_paused' event is not set.
+        lattice. The calculations only take place if the '_pause' event is not set.
         After doing the recalculations, we set the '_up_to_date' event and run any
         passed callback functions. For VIRTAC, the passed callback is
         ATIPServer.update_pvs which updates all softioc PVs with the fresh data.
@@ -363,11 +365,8 @@ class ATSimulator:
         logging.debug("Starting recalculation loop")
         while not self._quit_thread.is_set():
             await asyncio.wait_for(self._do_calc.wait(), None)
-            if self._paused.is_set():
-                async with self._resume_condition:
-                    await self._resume_condition.wait_for(
-                        lambda: not self._paused.is_set()
-                    )
+            if self._pause.is_set():
+                await asyncio.wait_for(self._resume.wait(), None)
             self._do_calc.clear()
 
             logging.info("Recalculating simulation with new setpoints.")
@@ -401,30 +400,34 @@ class ATSimulator:
 
     async def toggle_calculations(self):
         """Pause or unpause the physics calculations by setting or clearing the
-        _paused flag.
+        _pause event.
 
         .. Note:: This does not pause the emptying of the queue.
         """
-        if self._paused.is_set():
+        if self._pause.is_set():
             await self.unpause_calculations()
         else:
             self.pause_calculations()
 
     def pause_calculations(self):
-        """Pause the physics calculations by setting the _paused flag.
+        """Pause the physics calculations by setting the _pause event.
 
         .. Note:: This does not pause the emptying of the queue.
         """
-        if not self._paused.is_set():
-            self._paused.set()
+        if self._resume.is_set():
+            self._resume.clear()
+
+        if not self._pause.is_set():
+            self._pause.set()
 
     async def unpause_calculations(self):
-        """Unpause the physics calculations by clearing the _paused flag and notifying
+        """Unpause the physics calculations by clearing the _pause event and notifying
         anyone waiting on the resume condition."""
-        if self._paused.is_set():
-            self._paused.clear()
-            async with self._resume_condition:
-                self._resume_condition.notify_all()
+        if self._pause.is_set():
+            self._pause.clear()
+
+        if not self._resume.is_set():
+            self._resume.set()
 
     async def trigger_calculation(self):
         """Trigger the physics calculations by setting the _do_calc event.
