@@ -157,8 +157,8 @@ class ATSimulator:
                                         next recalculation cycle.
            _pause (asyncio.Event): An event used to temporarily pause the
                                       physics calculations.
-           _resume (asyncio.Event): An event used to temporarily pause the
-                                      physics calculations.
+           _resume (asyncio.Event): An event used to resume the physics
+                                      calculations.
            _calculation_task (asyncio.Task): A task to check the queue
                                         for new changes to the AT
                                         lattice and recalculate the
