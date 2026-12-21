@@ -1,13 +1,14 @@
 """Module containing an interface with the AT simulator."""
 
 import asyncio
-import concurrent
 import logging
 import multiprocessing
+import pickle
 import warnings
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from enum import StrEnum, auto
+from functools import partial
 
 import at
 import numpy
@@ -87,33 +88,15 @@ class LatticeData:
     radint: ArrayLike
 
 
-def calculate_optics(
-    at_lattice: at.lattice_object.Lattice, refpts: ArrayLike, sp: SimParams
-) -> LatticeData:
-    """Perform the physics calculations on the lattice.
-
-    .. Note:: We choose to use the more physically accurate find_orbit6 and
-       linopt6 functions over their faster but less representative 4d or 2d
-       equivalents (find_orbit4, linopt2, & linopt4), see the docstrings for
-       those functions in PyAT for more information.
-
-    Args:
-        at_lattice (at.lattice_object.Lattice): AT lattice definition.
-        refpts (numpy.typing.NDArray): A boolean array specifying the points at which
-            to calculate physics data.
-        sp (SimParams): An optional dataclass containing the pyAT simulation
-            parameters to use.
-
-    Returns:
-        LatticeData: The calculated lattice data.
-    """
-    logging.debug("Starting physics calculations.")
-    logging.debug(
-        f"Using simulation params: {sp.linopt}, emittance={sp.emittance}, chromaticity="
-        f"{sp.chromaticity}, radiation={sp.radiation}"
-    )
-
-    match sp.linopt:
+def orbit_helper(
+    linopt_mode,
+    at_lattice_pickle,
+    refpts,
+    last_orbit,
+):
+    """Calculate the orbit and linear optics for the supplied lattice."""
+    at_lattice = pickle.loads(at_lattice_pickle)
+    match linopt_mode:
         case LinoptType.LINOPT2:
             orbit_func = at_lattice.find_orbit
             linopt_func = at_lattice.linopt2
@@ -124,33 +107,55 @@ def calculate_optics(
             orbit_func = at_lattice.find_orbit6
             linopt_func = at_lattice.linopt6
 
-    # Perform pyAT orbit calculation
-    orbit0, _ = orbit_func()
+    orbit0, _ = orbit_func(refpts=refpts, guess=last_orbit)
     logging.debug("Completed orbit calculation.")
 
-    # Perform pyAT linear optics calculation
     _, beamdata, twiss = linopt_func(
         refpts=refpts,
-        get_chrom=sp.chromaticity,
         orbit=orbit0,
+        get_chrom=False,
         keep_lattice=True,
     )
     logging.debug("Completed linear optics calculation.")
 
-    if sp.emittance:
-        emitdata = at_lattice.ohmi_envelope(orbit=orbit0, keep_lattice=True)
-        logging.debug("Completed emittance calculation")
-    else:
-        emitdata = ()
+    full_twiss = numpy.zeros(len(refpts), dtype=twiss.dtype)
+    full_twiss[refpts] = twiss
+    return orbit0, beamdata, full_twiss
 
-    if sp.radiation:
-        radint = at_lattice.get_radiation_integrals(twiss=twiss)
-        logging.debug("Completed radiation calculation")
+
+def rad_chrom_helper(calc_rad, calc_chrom, at_lattice_pickle, full_twiss, dp_step):
+    """Calculate radiation integrals and chromoticity data for the supplied lattice."""
+    at_lattice = pickle.loads(at_lattice_pickle)
+    if calc_rad:
+        radint = at_lattice.get_radiation_integrals(twiss=full_twiss)
+        logging.debug("Completed radiation calculation.")
     else:
         radint = ()
 
-    logging.debug("All calculation complete.")
-    return LatticeData(twiss, beamdata.tune, beamdata.chromaticity, emitdata, radint)
+    if calc_chrom:
+        at_lattice.disable_6d(copy=False)
+        tunes_0 = at_lattice.get_tune(dp=0.0)
+        tunes_dp = at_lattice.get_tune(dp=dp_step)
+        chrom = (tunes_0 - tunes_dp) / dp_step
+        chrom = numpy.append(chrom, 0.0)
+        logging.debug("Completed chromaticity calculation.")
+    else:
+        chrom = ()
+
+    return radint, chrom
+
+
+def emit_helper(calc_emit, at_lattice_pickle, orbit0):
+    """Calculate emittance data for the supplied lattice and solved orbit."""
+    at_lattice = pickle.loads(at_lattice_pickle)
+    if calc_emit:
+        # Because this may be run on a different process to the one which calculated
+        # the orbit, we use keep_lattice=False to eliminate potential issues.
+        emit_data = at_lattice.ohmi_envelope(orbit=orbit0, keep_lattice=False)
+        logging.debug("Completed emittance calculation.")
+    else:
+        emit_data = ()
+    return emit_data
 
 
 class ATSimulator:
@@ -187,7 +192,7 @@ class ATSimulator:
                                         for new changes to the AT
                                         lattice and recalculate the
                                         physics data upon a change.
-            _new_data_lock (asyncio.Lock): A lock which can be taken
+           _new_data_lock (asyncio.Lock): A lock which can be taken
                                         to stop new caput callbacks
                                         being added to the queue while
                                         held.
@@ -261,11 +266,6 @@ class ATSimulator:
         if atsim._sim_params.linopt == LinoptType.LINOPT6:
             atsim._at_lat.enable_6d()
 
-        # Initial phys data calculation.
-        atsim._lattice_data = calculate_optics(
-            atsim._at_lat, atsim._rp, atsim._sim_params
-        )
-
         atsim._loop = asyncio.get_event_loop()  # TODO: check a loop is running
         atsim._lattice_change_queue = asyncio.Queue()
         atsim._pause = asyncio.Event()
@@ -276,11 +276,88 @@ class ATSimulator:
         atsim._up_to_date.set()
         atsim._new_data_lock = asyncio.Lock()
 
+        # Initial phys data calculation.
+        await atsim.run_lattice_calculations(atsim._at_lat)
+
         atsim._queue_handler_task = asyncio.create_task(atsim._queue_handler_loop())
         atsim._calculation_task = asyncio.create_task(
             atsim._recalculate_phys_data_loop(callback)
         )
         return atsim
+
+    async def run_lattice_calculations(self, at_lattice):
+        """Perform the physics calculations on the lattice.
+
+        .. Note:: Each part of the calculation which takes a significant amount
+        of time is executed in a new process which is awaited to allow other
+        cothreads to run. Where possible, multiple calculations are executed in
+        parallel across different processes.
+
+        .. Note:: We pickle the lattice once at the start. This means that we dont
+        have to pickle it each time we start a new process and it wont be overwritten
+        by any concurrent lattice changes.
+
+        Args:
+            at_lattice (at.lattice_object.Lattice): AT lattice definition.
+        """
+
+        at_lattice_pickle = pickle.dumps(at_lattice, protocol=pickle.HIGHEST_PROTOCOL)
+        sp = self._sim_params
+        dp_step = 1e-6
+        parallel_tasks = []
+
+        logging.debug("Starting physics calculations.")
+        logging.debug(
+            f"Using simulation params: {sp.linopt}, emittance={sp.emittance}, "
+            f"chromaticity={sp.chromaticity}, radiation={sp.radiation}"
+        )
+
+        orbit0, beamdata, twiss = await self._loop.run_in_executor(
+            self._executor,
+            partial(
+                orbit_helper,
+                sp.linopt,
+                at_lattice_pickle,
+                self._rp,
+                self._orbit,
+            ),
+        )
+
+        parallel_tasks.append(
+            self._loop.run_in_executor(
+                self._executor,
+                partial(
+                    emit_helper,
+                    sp.emittance,
+                    at_lattice_pickle,
+                    orbit0,
+                ),
+            )
+        )
+
+        parallel_tasks.append(
+            self._loop.run_in_executor(
+                self._executor,
+                partial(
+                    rad_chrom_helper,
+                    sp.radiation,
+                    sp.chromaticity,
+                    at_lattice_pickle,
+                    twiss,
+                    dp_step,
+                ),
+            )
+        )
+
+        # Wait for emittance, radiation and chromaticity calculations
+        emitdata, (radint, chrom) = await asyncio.gather(*parallel_tasks)
+        logging.debug("All calculation complete.")
+
+        beamdata["chromaticity"] = chrom
+        self._lattice_data = LatticeData(
+            twiss, beamdata.tune, beamdata.chromaticity, emitdata, radint
+        )
+        self._orbit = orbit0
 
     def queue_set(self, func, field, value):
         """Add a change to the queue, to be applied when the queue is emptied.
@@ -410,22 +487,15 @@ class ATSimulator:
             self._do_calc.clear()
 
             logging.info("Recalculating simulation with new setpoints.")
-            with concurrent.futures.ProcessPoolExecutor() as pool:
-                try:
-                    self._lattice_data = await self._loop.run_in_executor(
-                        pool,
-                        calculate_optics,
-                        self._at_lat,
-                        self._rp,
-                        self._sim_params,
-                    )
-                    logging.info("Finished calculation.")
-                except Exception as e:
-                    # If an error is found while doing the calculations we dont
-                    # update lattice data.
-                    at.warn(at.AtWarning(e), stacklevel=1)
-                    logging.warning("PVs will not be updated due to simulation exception.")
-                    continue
+            try:
+                await self.run_lattice_calculations(self._at_lat)
+                logging.info("Finished calculation.")
+            except Exception as e:
+                # If an error is found while doing the calculations we dont
+                # update lattice data.
+                at.warn(at.AtWarning(e), stacklevel=1)
+                logging.warning("PVs will not be updated due to simulation exception.")
+                continue
 
             async with self._new_data_lock:
                 # Signal the up to date flag since the physics data is now up to
