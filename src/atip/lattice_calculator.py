@@ -85,7 +85,6 @@ def _init_worker(log_level: int, formatter: logging.Formatter | None):
 def find_orbit_helper(
     linopt_mode,
     at_lattice_pickle,
-    refpts,
     last_orbit,
 ):
     """Calculate the orbit and linear optics for the supplied lattice."""
@@ -98,7 +97,7 @@ def find_orbit_helper(
         case LinoptType.LINOPT6:
             orbit_func = at_lattice.find_orbit6
 
-    orbit0, _ = orbit_func(refpts=refpts, guess=last_orbit)
+    orbit0, _ = orbit_func(guess=last_orbit)
     logging.debug("Completed orbit calculation.")
 
     return orbit0
@@ -223,7 +222,6 @@ class Calculator:
                 find_orbit_helper,
                 sp.linopt,
                 at_lattice_pickle,
-                self._rp,
                 self._orbit,
             ),
         )
