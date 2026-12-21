@@ -237,6 +237,7 @@ class ATSimulator:
             )
         atsim._at_lat = at_lattice
         atsim._rp = numpy.ones(len(at_lattice) + 1, dtype=bool)
+        atsim._orbit = None
 
         mp_ctx = multiprocessing.get_context("spawn")
         atsim._executor = ProcessPoolExecutor(
