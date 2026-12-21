@@ -95,18 +95,18 @@ class ATSimulator:
             sim_params = SimParams()
         atsim._sim_params = sim_params
 
-        atsim._loop = asyncio.get_running_loop()
-
         atsim._at_lat = at_lattice
         if atsim._sim_params.linopt == LinoptType.LINOPT6:
             atsim._at_lat.enable_6d()
 
+        # Create physics calculator and run inital calculations.
         atsim._calculator = Calculator(at_lattice)
-        # Initial phys data calculation.
         atsim._lattice_data = await atsim._calculator.run_lattice_calculations(
             atsim._at_lat, atsim._sim_params
         )
 
+        # Setup async control objects
+        atsim._loop = asyncio.get_running_loop()
         atsim._lattice_change_queue = asyncio.Queue()
         atsim._pause = asyncio.Event()
         atsim._resume = asyncio.Event()
@@ -116,6 +116,7 @@ class ATSimulator:
         atsim._up_to_date.set()
         atsim._new_data_lock = asyncio.Lock()
 
+        # Create async tasks
         atsim._queue_handler_task = asyncio.create_task(atsim._queue_handler_loop())
         atsim._calculation_task = asyncio.create_task(
             atsim._recalculate_phys_data_loop(callback)
