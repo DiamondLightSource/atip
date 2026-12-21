@@ -22,7 +22,7 @@ QUEUE_POP_BATCH_SIZE = 1000
 warnings.simplefilter("always", at.AtWarning)
 
 
-def _init_worker(log_level: int, formatter: logging.Formatter):
+def _init_worker(log_level: int, formatter: logging.Formatter | None):
     """Configure logging in a worker process.
 
     Workers started with the spawn or forkserver methods do not inherit the parent
@@ -31,9 +31,12 @@ def _init_worker(log_level: int, formatter: logging.Formatter):
 
     Args:
         log_level (int): The logging level to use in the worker process.
-        formatter (logging.Formatter): The parent process's root logger
+        formatter (logging.Formatter | None): The parent process's root logger
             formatter.
     """
+    if formatter is None:
+        formatter = logging.Formatter(logging.BASIC_FORMAT)
+
     handler = logging.StreamHandler()
     handler.setFormatter(
         logging.Formatter("%(processName)s " + formatter._fmt, formatter.datefmt)  # noqa: SLF001
@@ -250,7 +253,7 @@ class ATSimulator:
             initializer=_init_worker,
             initargs=(
                 logging.getLogger().getEffectiveLevel(),
-                logging.getLogger().handlers[0].formatter,
+                next((h.formatter for h in logging.getLogger().handlers), None),
             ),
         )
 
