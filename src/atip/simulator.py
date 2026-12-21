@@ -3,9 +3,9 @@
 import asyncio
 import concurrent
 import logging
+import warnings
 from dataclasses import dataclass
 from enum import StrEnum, auto
-from warnings import warn
 
 import at
 import numpy
@@ -16,6 +16,7 @@ from scipy.constants import speed_of_light
 MAX_QUEUE_GATHER_TIME = 1  # seconds
 QUEUE_GATHER_CUTOFF = 0.01  # seconds
 QUEUE_POP_BATCH_SIZE = 1000
+warnings.simplefilter("always", at.AtWarning)
 
 
 class LinoptType(StrEnum):
@@ -379,13 +380,12 @@ class ATSimulator:
                         self._rp,
                         self._sim_params,
                     )
+                    logging.info("Finished calculation.")
                 except Exception as e:
                     # If an error is found while doing the calculations we dont
                     # update lattice data.
-                    warn(at.AtWarning(e), stacklevel=1)
-                    logging.warning(
-                        "PVs will not be updated due to simulation exception"
-                    )
+                    at.warn(at.AtWarning(e), stacklevel=1)
+                    logging.warning("PVs will not be updated due to simulation exception.")
                     continue
 
             async with self._new_data_lock:
