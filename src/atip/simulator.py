@@ -6,7 +6,6 @@ import warnings
 
 import at
 import numpy
-from numpy.typing import ArrayLike
 from pytac.exceptions import DataSourceException, FieldException
 from scipy.constants import speed_of_light
 
@@ -35,8 +34,7 @@ class ATSimulator:
     .. Private Attributes:
             _at_lat (at.lattice_object.Lattice): The centralised instance of an AT
                     lattice from which the physics data is calculated.
-             _rp (numpy.typing.NDArray): A boolean array to be used as refpts for the
-                    physics calculations.
+
              _lattice_data (LatticeData): calculated physics data function linopt
                     (see at.lattice.linear.py).
             _lattice_change_queue (asyncio.Queue): A queue of changes to be applied to
@@ -61,7 +59,6 @@ class ATSimulator:
     _calculation_task: asyncio.Task
     _queue_handler_task: asyncio.Task
     _new_data_lock: asyncio.Lock
-    _rp: ArrayLike
     _at_lat: at.lattice_object.Lattice
     _sim_params: SimParams
 
@@ -259,8 +256,8 @@ class ATSimulator:
                 )
                 logging.info("Finished calculation.")
             except Exception as e:
-                # If an error is found while doing the calculations we dont
-                # update lattice data.
+                # If an error is found while doing the calculations we dont update the
+                # lattice data or PVs.
                 at.warn(at.AtWarning(e), stacklevel=1)
                 logging.warning("PVs will not be updated due to simulation exception.")
                 continue
