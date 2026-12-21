@@ -236,7 +236,6 @@ class ATSimulator:
                 f"If passed, 'callback' should be callable, {callback} is not."
             )
         atsim._at_lat = at_lattice
-        atsim._rp = numpy.ones(len(at_lattice) + 1, dtype=bool)
         atsim._orbit = None
 
         mp_ctx = multiprocessing.get_context("spawn")
@@ -250,6 +249,10 @@ class ATSimulator:
             ),
         )
 
+        atsim._rp = numpy.zeros(len(at_lattice) + 1, dtype=bool)
+        for i, element in enumerate(at_lattice):
+            if element.FamName == "BPM" or element.Class == "Dipole":
+                atsim._rp[i] = 1
 
         if sim_params is None:
             sim_params = SimParams()
