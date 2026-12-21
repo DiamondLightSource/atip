@@ -129,11 +129,13 @@ def linopt_helper(
         case LinoptType.LINOPT6:
             linopt_func = at_lattice.linopt6
 
+    # Because this may be run on a different process to the one which calculated
+    # the orbit, we use keep_lattice=False to eliminate potential issues.
     _, beamdata, twiss = linopt_func(
         refpts=refpts,
         orbit=orbit0,
         get_chrom=False,
-        keep_lattice=True,
+        keep_lattice=False,
     )
     logging.debug("Completed linear optics calculation.")
 
