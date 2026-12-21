@@ -91,7 +91,7 @@ class LatticeData:
     radint: ArrayLike
 
 
-def orbit_helper(
+def find_orbit_helper(
     linopt_mode,
     at_lattice_pickle,
     refpts,
@@ -102,16 +102,32 @@ def orbit_helper(
     match linopt_mode:
         case LinoptType.LINOPT2:
             orbit_func = at_lattice.find_orbit
-            linopt_func = at_lattice.linopt2
         case LinoptType.LINOPT4:
             orbit_func = at_lattice.find_orbit4
-            linopt_func = at_lattice.linopt4
         case LinoptType.LINOPT6:
             orbit_func = at_lattice.find_orbit6
-            linopt_func = at_lattice.linopt6
 
     orbit0, _ = orbit_func(refpts=refpts, guess=last_orbit)
     logging.debug("Completed orbit calculation.")
+
+    return orbit0
+
+
+def linopt_helper(
+    linopt_mode,
+    at_lattice_pickle,
+    refpts,
+    orbit0,
+):
+    """Calculate the orbit and linear optics for the supplied lattice."""
+    at_lattice = pickle.loads(at_lattice_pickle)
+    match linopt_mode:
+        case LinoptType.LINOPT2:
+            linopt_func = at_lattice.linopt2
+        case LinoptType.LINOPT4:
+            linopt_func = at_lattice.linopt4
+        case LinoptType.LINOPT6:
+            linopt_func = at_lattice.linopt6
 
     _, beamdata, twiss = linopt_func(
         refpts=refpts,
@@ -123,18 +139,23 @@ def orbit_helper(
 
     full_twiss = numpy.zeros(len(refpts), dtype=twiss.dtype)
     full_twiss[refpts] = twiss
-    return orbit0, beamdata, full_twiss
+    return beamdata, full_twiss
 
 
-def rad_chrom_helper(calc_rad, calc_chrom, at_lattice_pickle, full_twiss, dp_step):
-    """Calculate radiation integrals and chromoticity data for the supplied lattice."""
+def rad_helper(calc_rad, at_lattice_pickle, full_twiss):
+    """Calculate radiation integrals for the supplied lattice."""
     at_lattice = pickle.loads(at_lattice_pickle)
     if calc_rad:
         radint = at_lattice.get_radiation_integrals(twiss=full_twiss)
         logging.debug("Completed radiation calculation.")
     else:
         radint = ()
+    return radint
 
+
+def chrom_helper(calc_chrom, at_lattice_pickle, dp_step):
+    """Calculate chromaticity for the supplied lattice."""
+    at_lattice = pickle.loads(at_lattice_pickle)
     if calc_chrom:
         at_lattice.disable_6d(copy=False)
         tunes_0 = at_lattice.get_tune(dp=0.0)
@@ -144,8 +165,7 @@ def rad_chrom_helper(calc_rad, calc_chrom, at_lattice_pickle, full_twiss, dp_ste
         logging.debug("Completed chromaticity calculation.")
     else:
         chrom = ()
-
-    return radint, chrom
+    return chrom
 
 
 def emit_helper(calc_emit, at_lattice_pickle, orbit0):
@@ -307,7 +327,6 @@ class ATSimulator:
         at_lattice_pickle = pickle.dumps(at_lattice, protocol=pickle.HIGHEST_PROTOCOL)
         sp = self._sim_params
         dp_step = 1e-6
-        parallel_tasks = []
 
         logging.debug("Starting physics calculations.")
         logging.debug(
@@ -315,10 +334,10 @@ class ATSimulator:
             f"chromaticity={sp.chromaticity}, radiation={sp.radiation}"
         )
 
-        orbit0, beamdata, twiss = await self._loop.run_in_executor(
+        find_orbit_task = self._loop.run_in_executor(
             self._executor,
             partial(
-                orbit_helper,
+                find_orbit_helper,
                 sp.linopt,
                 at_lattice_pickle,
                 self._rp,
@@ -326,35 +345,56 @@ class ATSimulator:
             ),
         )
 
-        parallel_tasks.append(
-            self._loop.run_in_executor(
-                self._executor,
-                partial(
-                    emit_helper,
-                    sp.emittance,
-                    at_lattice_pickle,
-                    orbit0,
-                ),
-            )
+        chrom_task = self._loop.run_in_executor(
+            self._executor,
+            partial(
+                chrom_helper,
+                sp.chromaticity,
+                at_lattice_pickle,
+                dp_step,
+            ),
         )
 
-        parallel_tasks.append(
-            self._loop.run_in_executor(
-                self._executor,
-                partial(
-                    rad_chrom_helper,
-                    sp.radiation,
-                    sp.chromaticity,
-                    at_lattice_pickle,
-                    twiss,
-                    dp_step,
-                ),
-            )
+        orbit0 = await find_orbit_task
+
+        linopt_task = self._loop.run_in_executor(
+            self._executor,
+            partial(
+                linopt_helper,
+                sp.linopt,
+                at_lattice_pickle,
+                self._rp,
+                orbit0,
+            ),
+        )
+
+        emittance_task = self._loop.run_in_executor(
+            self._executor,
+            partial(
+                emit_helper,
+                sp.emittance,
+                at_lattice_pickle,
+                orbit0,
+            ),
+        )
+
+        beamdata, twiss = await linopt_task
+
+        rad_task = self._loop.run_in_executor(
+            self._executor,
+            partial(
+                rad_helper,
+                sp.radiation,
+                at_lattice_pickle,
+                twiss,
+            ),
         )
 
         # Wait for emittance, radiation and chromaticity calculations
-        emitdata, (radint, chrom) = await asyncio.gather(*parallel_tasks)
-        logging.debug("All calculation complete.")
+        emitdata, radint, chrom = await asyncio.gather(
+            emittance_task, rad_task, chrom_task
+        )
+        logging.debug("All calculations complete.")
 
         beamdata["chromaticity"] = chrom
         self._lattice_data = LatticeData(
