@@ -164,21 +164,6 @@ class ATSimulator:
                 break
         return changes
 
-    async def cancel_calculation_task(self, timeout=10):
-        """Quit the calculation thread after the current loop is complete."""
-        # TODO: Im not really sure what the purpose of this function is, as it
-        # kills all functionality in the virtac and there is no way to restart
-        # it? It also isnt called anywhere, although could be from the python shell
-
-        # Do one last calculation and then wait 0.5 seconds to give pvs a chance
-        # to be updated
-        await self.trigger_calculation()
-        await self._quit_thread.set()
-        await asyncio.sleep(0.5)
-        tasks = asyncio.all_tasks()
-        for task in tasks:
-            await task.cancel()
-
     async def _queue_handler_loop(self) -> None:
         """Handles removing items from the queue of requested lattice changes and
         processing them.
