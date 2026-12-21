@@ -21,6 +21,27 @@ QUEUE_POP_BATCH_SIZE = 1000
 warnings.simplefilter("always", at.AtWarning)
 
 
+def _init_worker(log_level: int, formatter: logging.Formatter):
+    """Configure logging in a worker process.
+
+    Workers started with the spawn or forkserver methods do not inherit the parent
+    process's logging configuration, so it must be set up again in each worker. The
+    parent's formatter is used, with its output prefixed by the process name.
+
+    Args:
+        log_level (int): The logging level to use in the worker process.
+        formatter (logging.Formatter): The parent process's root logger
+            formatter.
+    """
+    handler = logging.StreamHandler()
+    handler.setFormatter(
+        logging.Formatter("%(processName)s " + formatter._fmt, formatter.datefmt)  # noqa: SLF001
+    )
+    logger = logging.getLogger()
+    logger.setLevel(log_level)
+    logger.addHandler(handler)
+
+
 class LinoptType(StrEnum):
     LINOPT2 = auto()
     LINOPT4 = auto()
@@ -218,7 +239,15 @@ class ATSimulator:
         atsim._rp = numpy.ones(len(at_lattice) + 1, dtype=bool)
 
         mp_ctx = multiprocessing.get_context("spawn")
-        atsim._executor = ProcessPoolExecutor(max_workers=5, mp_context=mp_ctx)
+        atsim._executor = ProcessPoolExecutor(
+            max_workers=5,
+            mp_context=mp_ctx,
+            initializer=_init_worker,
+            initargs=(
+                logging.getLogger().getEffectiveLevel(),
+                logging.getLogger().handlers[0].formatter,
+            ),
+        )
 
 
         if sim_params is None:
