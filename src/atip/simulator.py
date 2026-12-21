@@ -3,7 +3,9 @@
 import asyncio
 import concurrent
 import logging
+import multiprocessing
 import warnings
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from enum import StrEnum, auto
 
@@ -214,6 +216,10 @@ class ATSimulator:
             )
         atsim._at_lat = at_lattice
         atsim._rp = numpy.ones(len(at_lattice) + 1, dtype=bool)
+
+        mp_ctx = multiprocessing.get_context("spawn")
+        atsim._executor = ProcessPoolExecutor(max_workers=5, mp_context=mp_ctx)
+
 
         if sim_params is None:
             sim_params = SimParams()
